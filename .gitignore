@@ -1,0 +1,14 @@
+# 运行痕迹，不入库
+/sessions/
+/logs/
+/target/
+
+# IDEA
+/.idea/
+*.iml
+
+# OS
+Thumbs.db
+.DS_Store
+# Project exclude paths
+/src/main/resources/web/
