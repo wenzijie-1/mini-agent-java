@@ -9,6 +9,7 @@ import java.io.PrintStream;
 import java.util.List;
 import java.util.Scanner;
 
+
 /**
  * 命令行入口：读一行 -> 判断是指令还是对话 -> 交给 AgentRuntime。
  * 任何异常都在循环内兜住，绝不退出进程。
