@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 
@@ -78,51 +79,111 @@ public class ContextManager {
      * 组装本轮发给 LLM 的消息列表。返回列表的第一个元素必然是 system 消息。
      */
     public List<ChatMessage> build(Session session, String systemPrompt) {
-        Objects.requireNonNull(session, "session must not be null");
         String prompt = (systemPrompt == null) ? "" : systemPrompt;
 
-        // ① 先做基础压缩：可能把旧消息折叠进 session.contextSummary 并从 session.messages 中删除
+        // ① 基础压缩：旧消息折叠进 contextSummary 并从 messages 中移除
         compressor.compressIfNeeded(session);
 
-        // ② 组装：system → 历史摘要(system) → 业务消息
-        List<ChatMessage> chat = new ArrayList<>();
-        List<MessageType> kinds = new ArrayList<>();                     // null 表示 system / 摘要
+        // ② 先裁消息（这里还能看到 MessageType），再转成 chat 消息
+        List<Message> kept = trimMessages(session.getMessages());
 
+        // ③ 组装：system → 历史摘要 → 业务消息
+        List<ChatMessage> chat = new ArrayList<>();
         chat.add(new ChatMessage("system", prompt));
-        kinds.add(null);
 
         String summary = session.getContextSummary();
         if (summary != null && !summary.isBlank()) {
             chat.add(new ChatMessage("system", SUMMARY_PREFIX + summary));
-            kinds.add(null);
         }
-
-        List<Message> messages = session.getMessages();
-        if (messages != null) {
-            for (Message m : messages) {
-                if (m == null || m.getType() == null) {
-                    continue;                                            // 脏数据不参与组装
-                }
-                chat.add(toChatMessage(m));
-                kinds.add(m.getType());
-            }
-        }
-
-        // ③ 条数裁剪（rule a）
-        trimByCount(chat, kinds);
-        // ④ 字符裁剪（rule b）
-        trimByChars(chat, kinds);
-        // ⑤ 成对性兜底：不留孤立 TOOL_RESULT
-        enforceToolPairing(chat, kinds);
-
-        // ⑥ 首条必定是 system
-        if (chat.isEmpty() || !"system".equals(chat.get(0).getRole())) {
-            chat.add(0, new ChatMessage("system", prompt));
-            kinds.add(0, null);
+        for (Message m : kept) {
+            chat.add(toChatMessage(m));
         }
         return chat;
     }
 
+    /**
+     * 裁剪消息列表，三条规则：
+     * 1) 工具调用与其结果必须成对，凑不成对的直接丢弃，避免孤立结果；
+     * 2) 条数超限时从最旧的开始丢；
+     * 3) 字符超限时先丢思考过程，再丢最旧的消息，最后一条永远保留。
+     */
+    private List<Message> trimMessages(List<Message> messages) {
+        List<Message> src = new ArrayList<>();
+        if (messages != null) {
+            for (Message m : messages) {
+                if (m != null && m.getType() != null) {
+                    src.add(m);
+                }
+            }
+        }
+
+        // ---- 规则 1：按「单元」切分，TOOL_CALL + 紧随的 TOOL_RESULT 合成一个单元 ----
+        List<List<Message>> units = new ArrayList<>();
+        for (int i = 0; i < src.size(); i++) {
+            Message m = src.get(i);
+            boolean isCall = (m.getType() == MessageType.TOOL_CALL);
+            boolean isResult = (m.getType() == MessageType.TOOL_RESULT);
+
+            if (isCall && i + 1 < src.size() && src.get(i + 1).getType() == MessageType.TOOL_RESULT) {
+                List<Message> pair = new ArrayList<>();
+                pair.add(m);
+                pair.add(src.get(++i));        // 跳过下一条，它已被合并
+                units.add(pair);
+            } else if (isCall || isResult) {
+                // 孤立调用或孤立结果：丢掉，否则模型会看到「调过工具却不知结果」而自行编造
+                continue;
+            } else {
+                List<Message> single = new ArrayList<>();
+                single.add(m);
+                units.add(single);
+            }
+        }
+
+        // ---- 规则 2：条数超限，从最旧的丢 ----
+        int maxTurns = config.getMaxContextTurns();
+        if (maxTurns > 0) {
+            while (units.size() > maxTurns) {
+                units.remove(0);
+            }
+        }
+
+        // ---- 规则 3：字符超限，先丢思考过程，再丢最旧 ----
+        int maxChars = config.getMaxContextChars();
+        if (maxChars > 0) {
+            // 3.1 先把最旧的思考过程逐个丢掉
+            Iterator<List<Message>> it = units.iterator();
+            while (it.hasNext() && charsOf(units) > maxChars) {
+                List<Message> unit = it.next();
+                if (unit.size() == 1 && unit.get(0).getType() == MessageType.THOUGHT) {
+                    it.remove();
+                }
+            }
+            // 3.2 还超就丢最旧的单元，但至少留一条
+            while (charsOf(units) > maxChars && units.size() > 1) {
+                units.remove(0);
+            }
+        }
+
+        List<Message> result = new ArrayList<>();
+        for (List<Message> unit : units) {
+            result.addAll(unit);
+        }
+        return result;
+    }
+
+    /** 消息字符总数，用于判断是否超预算。 */
+    private int charsOf(List<List<Message>> units) {
+        int total = 0;
+        for (List<Message> unit : units) {
+            for (Message m : unit) {
+                String content = m.getContent();
+                if (content != null) {
+                    total += content.length();
+                }
+            }
+        }
+        return total;
+    }
     // ==================================================================== 映射
 
     /**
