@@ -20,7 +20,6 @@ import com.example.miniagent.trace.TraceLogger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,38 +54,7 @@ public class AgentRuntime {
 
     // ==================== 常量 ====================
 
-    /** 未显式指定用户时使用的默认 userId（run 只有 sessionId 参数）。 */
-    public static final String DEFAULT_USER_ID = "user-default";
 
-    /** LLM 输出连续解析失败多少次后放弃（终止条件 c）。 */
-    private static final int MAX_PARSE_FAILURES = 2;
-
-    /** 工具连续失败多少次后放弃（终止条件 d）。 */
-    private static final int MAX_TOOL_FAILURES = 2;
-
-    /** traceId 取 UUID 前 8 位。 */
-    private static final int TRACE_ID_LENGTH = 8;
-
-    /**
-     * system prompt 模板：%s 处填工具清单 JSON。
-     * 用常量字符串 + 占位符，以后改协议只改这一处。
-     */
-    public static final String SYSTEM_PROMPT_TEMPLATE =
-            "你是一个最小可用的智能体（Agent）。工作方式：先判断能否直接回答，需要外部能力时调用工具，"
-                    + "看到工具结果后再继续判断，直到给出最终回答。\n"
-                    + "\n"
-                    + "【可用工具清单（JSON Schema）】\n"
-                    + "%s\n"
-                    + "\n"
-                    + "【输出协议（必须严格遵守）】\n"
-                    + "1. 每次只输出一个 JSON 对象，不要输出任何额外文字，不要使用 Markdown 代码块。\n"
-                    + "2. 需要调用工具时，输出：\n"
-                    + "{\"thought\":\"你的思考\",\"tool_call\":{\"name\":\"工具名\",\"arguments\":{\"参数名\":\"参数值\"}},\"final_answer\":null}\n"
-                    + "3. 不需要工具、可以直接回答时，输出：\n"
-                    + "{\"thought\":\"你的思考\",\"tool_call\":null,\"final_answer\":\"给用户的回答\"}\n"
-                    + "4. 一次只允许一个 tool_call；tool_call 与 final_answer 二选一。\n"
-                    + "5. arguments 的键必须与工具 parametersSchema 中的定义一致，必填项不能缺失。\n"
-                    + "6. 不要自己编造工具结果；工具结果会由系统在下一轮以工具结果消息的形式提供给你。";
 
     // ==================== 依赖 ====================
 
@@ -142,151 +110,166 @@ public class AgentRuntime {
         }
     }
 
+    /**
+     * 一次完整的 Agent 执行：
+     * 接收输入 → 问模型（直接回复 or 调工具）→ 调用工具 → 根据结果判断继续还是返回。
+     */
     private String doRun(String sessionId, String userInput) {
-        // ==================== 第 1 步：接收用户输入 ====================
-        Session session = sessions.getOrCreate(sessionId, DEFAULT_USER_ID);
-        sessions.appendMessage(sessionId, Message.userInput(userInput));
-        session = refresh(sessionId, session);
-
-        final String systemPrompt = buildSystemPrompt();
-        final String toolsSchemaJson = registry.toLlmSchemaJson();
+        final String userId = "user-default";
         final int maxTurns = config.getMaxLoopTurns() <= 0 ? 1 : config.getMaxLoopTurns();
+        final int maxParseFailures = 2;   // 连续解析失败上限
+        final int maxToolFailures = 2;    // 连续工具失败上限
 
-        int turn = 0;                       // 已进行的循环轮次
-        int parseFailures = 0;              // 连续解析失败次数
-        int consecutiveToolFailures = 0;    // 连续工具失败次数
-        String lastObservation = "（还没有任何工具结果）";
+        // ==================== 第 1 步：接收用户输入 ====================
+        sessions.getOrCreate(sessionId, userId);
+        sessions.appendMessage(sessionId, Message.userInput(userInput));
+
+        // 固定指令：工具清单 + 输出协议，一起放进 system prompt
+        final String toolsSchemaJson = registry.toLlmSchemaJson();
+        final String systemPrompt =
+                "你是一个最小可用 Agent。可用工具如下（JSON Schema）：\n" + toolsSchemaJson + "\n"
+                        + "你每次只能输出一行 JSON，不要输出任何其他文字，格式固定为：\n"
+                        + "{\"thought\":\"思考过程\",\"tool_call\":{\"name\":\"工具名\",\"arguments\":{...}},\"final_answer\":null}\n"
+                        + "不需要调用工具时，tool_call 写 null，final_answer 写最终回答。\n"
+                        + "需要调用工具时，final_answer 写 null；一次只能调用一个工具，参数必须符合上面的 Schema。";
+
+        final OutputParser outputParser = new OutputParser();
+
+        int turn = 0;                  // 本次请求内的循环轮次
+        int parseFailures = 0;         // 连续解析失败次数
+        int toolFailures = 0;          // 连续工具失败次数
+        String lastObservation = "（暂无工具结果）";
 
         while (turn < maxTurns) {
             turn++;
-            session = refresh(sessionId, session);
+            Session session = sessions.get(sessionId);
+            session.setTurnCount(session.getTurnCount() + 1);
 
             // ==================== 第 2 步：决策 ====================
             String raw;
             try {
                 List<ChatMessage> ctx = context.build(session, systemPrompt);
                 raw = llm.chat(ctx, toolsSchemaJson);
-            } catch (LlmException e) {
-                // 终止条件 e：LlmClient 内部重试已耗尽
-                safeLogTurn(sessionId, turn, "STOP", "LLM 调用失败（重试已耗尽）：" + safeMessage(e));
-                log.warn("LLM 调用失败, sessionId={}, turn={}", sessionId, turn, e);
-                return finish(sessionId, session, "LLM 调用失败，请稍后重试。原因：" + safeMessage(e));
             } catch (RuntimeException e) {
-                // LLM 实现抛了非 LlmException 的运行时异常，同样不许漏出去
-                safeLogTurn(sessionId, turn, "STOP", "LLM 调用抛出非预期异常：" + safeMessage(e));
-                log.warn("LLM 调用抛出非预期异常, sessionId={}, turn={}", sessionId, turn, e);
-                return finish(sessionId, session, "LLM 调用异常，请稍后重试。原因：" + safeMessage(e));
+                trace.logTurn(sessionId, turn, "STOP", "LLM 调用失败：" + e.getMessage());
+                sessions.save(session);
+                return "LLM 调用失败，请稍后重试。原因：" + e.getMessage();
             }
 
-            LlmResponse resp = parseOrNull(raw);
-            SimpleRouter.Decision decision = (resp == null)
-                    ? SimpleRouter.Decision.INVALID
-                    : SimpleRouter.decide(resp);
+            // 解析模型输出：失败时为 null
+            LlmResponse resp;
+            try {
+                resp = outputParser.parse(raw);
+            } catch (LlmException e) {
+                resp = null;
+            }
 
-            // ---------- 分支 0：输出不可解析 / 协议不完整 ----------
-            if (decision == SimpleRouter.Decision.INVALID) {
+            boolean hasCall = resp != null && resp.getToolCall() != null
+                    && resp.getToolCall().getName() != null
+                    && !resp.getToolCall().getName().isBlank();
+            boolean hasAnswer = resp != null && resp.getFinalAnswer() != null
+                    && !resp.getFinalAnswer().isBlank();
+
+            // ---------- 分支 0：解析失败，或既没有工具调用也没有最终答案 ----------
+            if (!hasCall && !hasAnswer) {
                 parseFailures++;
-                safeLogTurn(sessionId, turn, "CONTINUE", "LLM 输出不可解析，第 " + parseFailures + " 次");
-                log.warn("LLM 输出不可解析, sessionId={}, turn={}, raw={}", sessionId, turn, raw);
-
-                if (parseFailures >= MAX_PARSE_FAILURES) {
-                    // 终止条件 c
-                    safeLogTurn(sessionId, turn, "STOP", "连续 " + MAX_PARSE_FAILURES + " 次解析失败，放弃本次执行");
-                    return finish(sessionId, session, "LLM 输出格式异常，请重试");
+                trace.logTurn(sessionId, turn, "CONTINUE", "LLM 输出不可解析，第 " + parseFailures + " 次");
+                if (parseFailures >= maxParseFailures) {
+                    trace.logTurn(sessionId, turn, "STOP", "连续 " + maxParseFailures + " 次解析失败");
+                    sessions.save(session);
+                    return "LLM 输出格式异常，请重试";
                 }
-
-                // 把错误以 USER 消息回灌，给模型一次改正的机会
+                // 把格式要求当作用户消息回灌，给模型一次改正机会
                 sessions.appendMessage(sessionId, Message.userInput(
-                        "你上一次的输出无法按约定解析。请只输出一个合法 JSON 对象，严格遵守："
-                                + "{\"thought\":\"...\",\"tool_call\":null 或 {\"name\":\"工具名\",\"arguments\":{...}},\"final_answer\":\"...\"}"));
-                session = refresh(sessionId, session);
-                countTurnAndSave(sessionId, session);
+                        "你上一次的输出不符合约定，请只输出一行合法 JSON："
+                                + "{\"thought\":\"...\",\"tool_call\":null,\"final_answer\":\"回答\"} 或 "
+                                + "{\"thought\":\"...\",\"tool_call\":{\"name\":\"工具名\",\"arguments\":{...}},\"final_answer\":null}"));
                 continue;
             }
-
-            // 解析成功：连续失败计数清零
             parseFailures = 0;
 
-            // 思考过程写入 session（空内容不写）
-            String thought = resp.getThought();
-            if (thought != null && !thought.isBlank()) {
-                sessions.appendMessage(sessionId, Message.thought(thought));
-                session = refresh(sessionId, session);
+            // 思考过程写入会话（空内容不写）
+            if (resp.getThought() != null && !resp.getThought().isBlank()) {
+                sessions.appendMessage(sessionId, Message.thought(resp.getThought()));
             }
 
-            // ---------- 分支 A：直接回复 ----------
-            if (decision == SimpleRouter.Decision.DIRECT_REPLY) {
-                safeLogTurn(sessionId, turn, "DIRECT_REPLY", "模型未请求工具，直接给出最终回答");
-                log.info("决策=DIRECT_REPLY, sessionId={}, turn={}", sessionId, turn);
-                return finish(sessionId, session, resp.getFinalAnswer());
+            // ---------- 分支 A：直接回复，循环结束 ----------
+            if (!hasCall) {
+                trace.logTurn(sessionId, turn, "DIRECT_REPLY", "模型未请求工具，直接给出回答");
+                sessions.appendMessage(sessionId, Message.finalAnswer(resp.getFinalAnswer()));
+                sessions.save(session);
+                return resp.getFinalAnswer();
             }
 
-            // ---------- 分支 B：调用工具（第 3 步） ----------
+            // ==================== 第 3 步：调用工具 ====================
             ToolCall call = resp.getToolCall();
-            String toolName = (call.getName() == null) ? "" : call.getName().trim();
-            Map<String, Object> arguments = (call.getArguments() == null)
+            String toolName = call.getName().trim();
+            Map<String, Object> arguments = call.getArguments() == null
                     ? new LinkedHashMap<>() : call.getArguments();
-            String traceId = newTraceId();
-            long started = System.currentTimeMillis();
+            String traceId = UUID.randomUUID().toString().substring(0, 8);
+            long startedAt = System.currentTimeMillis();
 
-            Optional<Tool> found = registry.find(toolName);
             ToolResult result;
+            Optional<Tool> found = registry.find(toolName);
 
             if (found.isEmpty()) {
-                // 异常处理①：未知工具——不抛异常，返回可用工具清单让模型自己改道
-                long latencyMs = System.currentTimeMillis() - started;
+                // 异常①：工具不存在 → 不抛异常，返回可用工具清单让模型改道
+                trace.logTurn(sessionId, turn, "CALL_TOOL", "模型请求了不存在的工具：" + toolName);
                 result = ToolResult.fail(
-                        "未知工具 " + toolName + "，可用工具：" + String.join(",", registry.toolNames()), latencyMs);
-                safeLogTurn(sessionId, turn, "CALL_TOOL", "模型请求了不存在的工具：" + toolName);
-                log.warn("未知工具, sessionId={}, turn={}, name={}", sessionId, turn, toolName);
+                        "未知工具 " + toolName + "，可用工具：" + String.join(",", registry.toolNames()),
+                        System.currentTimeMillis() - startedAt);
             } else {
                 Tool tool = found.get();
-                safeLogTurn(sessionId, turn, "CALL_TOOL", "调用工具 " + toolName + "，参数 " + arguments);
-                log.info("决策=CALL_TOOL, sessionId={}, turn={}, tool={}, args={}", sessionId, turn, toolName, arguments);
+                trace.logTurn(sessionId, turn, "CALL_TOOL", "调用工具 " + toolName + "，参数 " + arguments);
 
-                String validationError = validateArguments(tool, arguments);
-                if (validationError != null) {
-                    // 异常处理②：参数 Schema 不符——返回明确的校验失败说明
-                    long latencyMs = System.currentTimeMillis() - started;
-                    result = ToolResult.fail(validationError, latencyMs);
-                    log.warn("参数校验失败, sessionId={}, turn={}, tool={}, reason={}",
-                            sessionId, turn, toolName, validationError);
+                // 异常②：必填参数缺失 → 不执行工具，返回明确的校验说明
+                String missing = null;
+                Object required = tool.parametersSchema() == null
+                        ? null : tool.parametersSchema().get("required");
+                if (required instanceof List<?> requiredList) {
+                    for (Object key : requiredList) {
+                        Object value = arguments.get(String.valueOf(key));
+                        if (value == null || String.valueOf(value).isBlank()) {
+                            missing = String.valueOf(key);
+                            break;
+                        }
+                    }
+                }
+
+                if (missing != null) {
+                    result = ToolResult.fail("参数校验失败：缺少必填参数 " + missing,
+                            System.currentTimeMillis() - startedAt);
                 } else {
+                    // 异常③：工具内部异常 → 转成失败结果回灌，程序不崩
                     ToolResult executed = null;
                     String errorText = null;
                     try {
                         executed = tool.execute(arguments);
                         if (executed == null) {
-                            errorText = "工具 " + toolName + " 返回了 null 结果";
+                            errorText = "工具 " + toolName + " 返回了 null";
                         }
                     } catch (ToolException e) {
-                        // 异常处理③：工具自己声明的业务异常
-                        errorText = "工具 " + toolName + " 执行失败：" + safeMessage(e);
+                        errorText = "工具 " + toolName + " 执行失败：" + e.getMessage();
                     } catch (RuntimeException e) {
-                        // 异常处理③：工具实现里的任何运行时异常
-                        errorText = "工具 " + toolName + " 抛出运行时异常：" + safeMessage(e);
+                        errorText = "工具 " + toolName + " 抛出运行时异常：" + e.getMessage();
                     }
-                    if (executed != null) {
-                        result = executed;      // 保留工具自己填的 output / latencyMs
-                    } else {
-                        long latencyMs = System.currentTimeMillis() - started;
-                        result = ToolResult.fail(errorText, latencyMs);
-                    }
+                    result = (executed != null)
+                            ? executed
+                            : ToolResult.fail(errorText, System.currentTimeMillis() - startedAt);
                 }
             }
 
-            long latencyMs = System.currentTimeMillis() - started;
+            long latencyMs = System.currentTimeMillis() - startedAt;
             boolean success = result.isSuccess();
             String observation = success
                     ? (result.getOutput() == null ? "" : result.getOutput())
-                    : (result.getError() == null ? "工具执行失败（无错误信息）" : result.getError());
+                    : (result.getError() == null ? "工具执行失败" : result.getError());
 
-            // 工具调用与结果成对写入 session（成功与否都写）
+            // 工具的「调用」与「结果」成对写入会话，成功失败都写
             sessions.appendMessage(sessionId, Message.toolCall(call, traceId));
             sessions.appendMessage(sessionId, Message.toolResult(observation, traceId));
-            session = refresh(sessionId, session);
 
-            // 每个工具调用都产生一条 TraceRecord
+            // 每次工具调用都留一条 trace
             TraceRecord record = new TraceRecord();
             record.setTraceId(traceId);
             record.setSessionId(sessionId);
@@ -298,85 +281,27 @@ public class AgentRuntime {
             record.setLatencyMs(latencyMs);
             record.setError(success ? null : result.getError());
             record.setTimestamp(System.currentTimeMillis());
-            safeLogTrace(record);
+            trace.logTrace(record);
 
             lastObservation = observation;
-            consecutiveToolFailures = success ? 0 : consecutiveToolFailures + 1;
-            countTurnAndSave(sessionId, session);
+            toolFailures = success ? 0 : toolFailures + 1;
 
             // ==================== 第 4 步：结果判断 ====================
-            // 4.1 工具执行成功，且这一轮 LLM 顺带给了最终答案 → 直接返回
-            String sameTurnAnswer = resp.getFinalAnswer();
-            if (success && sameTurnAnswer != null && !sameTurnAnswer.isBlank()) {
-                safeLogTurn(sessionId, turn, "DIRECT_REPLY", "工具执行成功后同一轮给出了最终回答");
-                return finish(sessionId, session, sameTurnAnswer);
+            if (toolFailures >= maxToolFailures) {
+                trace.logTurn(sessionId, turn, "STOP", "工具连续 " + toolFailures + " 次失败");
+                sessions.save(session);
+                return "工具反复执行失败：" + lastObservation;
             }
-
-            // 4.2 终止条件 d：工具连续失败
-            if (consecutiveToolFailures >= MAX_TOOL_FAILURES) {
-                safeLogTurn(sessionId, turn, "STOP",
-                        "工具连续 " + consecutiveToolFailures + " 次失败（success=false），放弃本次执行");
-                return finish(sessionId, session, "工具反复执行失败：" + lastObservation);
-            }
-
-            // 4.3 继续循环：工具结果已进会话，回到第 2 步
-            safeLogTurn(sessionId, turn, "CONTINUE", "工具结果已写入会话，继续下一轮决策");
+            trace.logTurn(sessionId, turn, "CONTINUE", "工具结果已写入会话，继续下一轮决策");
         }
 
-        // ==================== 终止条件 b：达到最大轮次 ====================
-        safeLogTurn(sessionId, turn, "STOP", "达到最大轮次限制 " + maxTurns);
-        return finish(sessionId, session, "已达到最大轮次限制（" + maxTurns + "），这是目前掌握的信息："
-                + lastObservation + "。你可以补充更明确的信息后让我继续。");
+        // 循环正常结束 = 达到最大轮次
+        trace.logTurn(sessionId, turn, "STOP", "达到最大轮次限制 " + maxTurns);
+        Session session = sessions.get(sessionId);
+        sessions.save(session);
+        return "已达到最大轮次限制（" + maxTurns + "），目前掌握的信息：" + lastObservation + "。";
     }
-
     // ==================== 私有辅助方法 ====================
-
-    /** 解析 LLM 原始输出；解析异常只算「这次失败」，不向外抛。 */
-    private LlmResponse parseOrNull(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        try {
-            return parser.parse(raw);
-        } catch (RuntimeException e) {
-            log.warn("OutputParser 解析失败: {}", safeMessage(e));
-            return null;
-        }
-    }
-
-    /** 组装 system prompt：%s 填工具清单；工具描述里若有 % 先转义，避免 String.format 抛异常。 */
-    private String buildSystemPrompt() {
-        String toolsJson = registry.toLlmSchemaJson();
-        if (toolsJson == null) {
-            toolsJson = "[]";
-        }
-        return String.format(SYSTEM_PROMPT_TEMPLATE, toolsJson.replace("%", "%%"));
-    }
-
-    /** 返回最终答案：写 FINAL_ANSWER 消息 → 累加 turnCount → 落盘。 */
-    private String finish(String sessionId, Session session, String answer) {
-        String text = (answer == null || answer.isBlank()) ? "（模型没有给出内容）" : answer;
-        sessions.appendMessage(sessionId, Message.finalAnswer(text));
-        countTurnAndSave(sessionId, session);
-        return text;
-    }
-
-    /** turnCount 在 Session 上累加并保存（Session.addMessage 不会自增轮次，轮次由 runtime 维护）。 */
-    private void countTurnAndSave(String sessionId, Session session) {
-        Session current = refresh(sessionId, session);
-        current.setTurnCount(current.getTurnCount() + 1);
-        sessions.save(current);
-    }
-
-    /** 重新取一次会话，保证拿到 append 之后的最新状态。 */
-    private Session refresh(String sessionId, Session fallback) {
-        Session latest = sessions.get(sessionId);
-        return (latest == null) ? fallback : latest;
-    }
-
-    private String newTraceId() {
-        return UUID.randomUUID().toString().replace("-", "").substring(0, TRACE_ID_LENGTH);
-    }
 
     private String safeMessage(Throwable t) {
         if (t == null) {
@@ -384,15 +309,6 @@ public class AgentRuntime {
         }
         String m = t.getMessage();
         return (m == null || m.isBlank()) ? t.getClass().getSimpleName() : m;
-    }
-
-    /** trace 写失败不能影响主流程。 */
-    private void safeLogTrace(TraceRecord record) {
-        try {
-            trace.logTrace(record);
-        } catch (RuntimeException e) {
-            log.warn("TraceLogger.logTrace 失败（已忽略）：{}", safeMessage(e));
-        }
     }
 
     /** 记录每轮决策：decision ∈ DIRECT_REPLY / CALL_TOOL / CONTINUE / STOP。 */
@@ -407,81 +323,4 @@ public class AgentRuntime {
 
     // -------------------- 参数 Schema 校验 --------------------
 
-    /**
-     * 按工具自己声明的 parametersSchema 做最小校验：
-     * 必填项缺失 / 类型不符 都返回可读的中文说明；通过则返回 null。
-     */
-    private String validateArguments(Tool tool, Map<String, Object> arguments) {
-        Map<String, Object> schema;
-        try {
-            schema = tool.parametersSchema();
-        } catch (RuntimeException e) {
-            return "无法读取工具 " + tool.name() + " 的参数 Schema：" + safeMessage(e);
-        }
-        if (schema == null || schema.isEmpty()) {
-            return null;    // 没声明 Schema 就跳过校验
-        }
-
-        Object requiredObj = schema.get("required");
-        if (requiredObj instanceof List<?>) {
-            List<String> missing = new ArrayList<>();
-            for (Object item : (List<?>) requiredObj) {
-                String key = String.valueOf(item);
-                if (!arguments.containsKey(key) || arguments.get(key) == null) {
-                    missing.add(key);
-                }
-            }
-            if (!missing.isEmpty()) {
-                return "参数校验失败：缺少必填字段 " + String.join("、", missing)
-                        + "；该工具的必填字段是 " + requiredObj + "，请补齐后重试";
-            }
-        }
-
-        Object propsObj = schema.get("properties");
-        if (propsObj instanceof Map<?, ?>) {
-            for (Map.Entry<?, ?> entry : ((Map<?, ?>) propsObj).entrySet()) {
-                String key = String.valueOf(entry.getKey());
-                if (!arguments.containsKey(key)) {
-                    continue;   // 非必填且未提供 → 跳过
-                }
-                Object value = arguments.get(key);
-                if (value == null) {
-                    continue;
-                }
-                Object expectedType = null;
-                if (entry.getValue() instanceof Map<?, ?>) {
-                    expectedType = ((Map<?, ?>) entry.getValue()).get("type");
-                }
-                if (expectedType == null) {
-                    continue;
-                }
-                if (!typeMatches(String.valueOf(expectedType), value)) {
-                    return "参数校验失败：字段 " + key + " 期望类型 " + expectedType
-                            + "，实际是 " + value.getClass().getSimpleName() + "（值：" + value + "）";
-                }
-            }
-        }
-        return null;
-    }
-
-    /** JSON Schema 的 type 与实际 Java 类型的粗略映射。 */
-    private boolean typeMatches(String expected, Object actual) {
-        switch (expected) {
-            case "string":
-                return actual instanceof String;
-            case "integer":
-                return actual instanceof Integer || actual instanceof Long
-                        || actual instanceof Short || actual instanceof Byte;
-            case "number":
-                return actual instanceof Number;
-            case "boolean":
-                return actual instanceof Boolean;
-            case "array":
-                return actual instanceof List<?>;
-            case "object":
-                return actual instanceof Map<?, ?>;
-            default:
-                return true;    // 未识别的类型不拦
-        }
-    }
 }
