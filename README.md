@@ -1,488 +1,506 @@
-# mini-agent｜从零实现的最小可用 Agent
-> 验收材料索引：要求对照表 §A｜操作序列见「手工验收」｜缺陷清单见 §11｜基线 `Tests run: 78, Failures: 0, Errors: 0, Skipped: 1`
-> Java 17 + Maven 的单进程 Agent（CLI + 简易 Web 演示）。核心 Agent Runtime 自行实现，
-> **不依赖任何 Agent 框架**（langgraph / langchain4j / spring-ai / semantic-kernel / openhands / openclaw / PI 等一律未使用）。
+# MiniAgent — 从零实现的最小可用 Agent
 
----
-## AI Coding提示词： 
-https://ima.qq.com/share/#/ai-chat/YWxIRyCQf
-## 1. 项目简介与「从零实现」的证明方式
-
-### 1.1 它是什么
-
-接收用户输入 → 由 LLM 依据**工具参数 Schema** 自主决定「直接回答」还是「调用工具」 → 执行工具
-→ 把结果回填给 LLM → 判断「继续」还是「返回」。附带会话隔离、上下文管理、异常兜底与 trace 日志。
-
-### 1.2 「从零实现」的五条可验证证据
-
-1. **依赖层面**：`pom.xml` 只有 jackson-databind、slf4j-api、logback-classic、junit-jupiter（test）
-   与 maven-shade-plugin。执行 `mvn dependency:tree` 可复核，**不存在任何 Agent/编排框架**。
-2. **主流程自研**：四步循环全部逻辑集中在 `runtime/AgentRuntime.java` 的 `run(String, String)` 内。
-3. **协议自研**：输出协议的**构造**在 `llm/OpenAiLlmClient`，**解析**在 `llm/OutputParser`，均为自写。
-4. **周边自研**：`tool/ToolRegistry`、`session/SessionStore`、`context/ContextCompressor`、
-   `trace/TraceLogger` 全部自写。
-5. **Web 层也未引入框架**：简易前端只用 JDK 自带的 `com.sun.net.httpserver.HttpServer`
-   （`cli/WebServer.java`）+ 原生 JS 单页（`resources/web/index.html`），依赖表仍然只有那四类。
-
-> 允许使用 AI 工具辅助编码，但以上五点在仓库内可直接验证。
-
-### 1.3 依赖清单
-
-| 依赖 | 版本 | scope | 用途 |
-|---|---|---|---|
-| `com.fasterxml.jackson.core:jackson-databind` | 2.17.2 | compile | JSON 解析/生成（请求体、协议对象、会话落盘） |
-| `org.slf4j:slf4j-api` | 2.0.13 | compile | 日志门面 |
-| `ch.qos.logback:logback-classic` | 1.5.6 | runtime | 日志实现（`logs/agent.log`） |
-| `org.junit.jupiter:junit-jupiter` | 5.10.2 | test | 单元测试 |
-| `maven-shade-plugin` | 3.5.3 | build | 打可执行 fat jar |
+一个不依赖任何 Agent 框架（LangGraph / OpenHands / OpenClaw / PI 等）自行实现的命令行 Agent。
+核心 Agent Runtime、工具调度、上下文管理、输出解析全部手写，用 JDK 17 + Maven 构建。
 
 ---
 
-## 2. 架构图
+## 一、项目定位
 
-```
-                    用户（IDEA 终端 / 浏览器）
-                              │
-                 ┌────────────┴────────────┐
-                 │ cli                     │
-                 │  Main（命令行）          │
-                 │  WebMain + WebServer    │  ← JDK 自带 HttpServer
-                 │  AppFactory（装配）      │
-                 │  SessionScopedTodoTool  │  ← 给 todo 打会话标签
-                 └────────────┬────────────┘
-                              │ run(sessionId, input)
-                              ▼
-        ┌─────────────────────────────────────────┐
-        │ runtime   ★核心，自研                    │
-        │  AgentRuntime：装配→问LLM→决策→执行      │
-        │  SimpleRouter：三值决策                  │
-        └──┬─────────┬────────┬────────┬─────────┬─┘
-           ▼         ▼        ▼        ▼         ▼
-        ┌─────┐  ┌──────┐ ┌───────┐ ┌───────┐ ┌────────┐
-        │ llm │  │ tool │ │session│ │context│ │ trace  │
-        │Client│ │Registry││Manager│ │Manager│ │Logger  │
-        │+Parser│ │+4工具 ││+Store │ │+Compres│ │+日志   │
-        └──┬──┘  └──┬───┘ └──┬────┘ └──┬────┘ └───┬────┘
-           ▼        ▼        ▼         ▼          ▼
-        远端LLM   工具实现  sessions/  近窗+摘要   logs/agent.log
-        /mock
+把主流框架里藏在内部的能力拆开，逐件自己实现：
 
-   共享数据模型（所有模块共用，无反向依赖）：domain
-   （Role/MessageType/Message/ToolCall/ToolResult/TraceRecord/Session/AgentConfig）
-```
+| 常见框架里的能力 | 本项目中的实现 |
+|---|---|
+| 模型抽象层 | `LlmClient` / `OpenAiLlmClient`（JDK `HttpClient` 手写 HTTP 调用） |
+| 工具定义与 Schema | `Tool` 接口 + `ToolSpec` + `ToolRegistry` |
+| 工具执行与异常兜底 | `AgentRuntime.doRun` 中三层防御 |
+| 自动工具循环（类似 AiServices） | `AgentRuntime.doRun` 的 `while` 主循环 |
+| 会话记忆 | `SessionManager` + `SessionStore`（内存 / 文件两种实现） |
+| 上下文窗口与压缩 | `ContextManager` + `ContextCompressor` |
+| 可观测性 | `TraceLogger` + logback |
 
-**依赖方向**：`cli → runtime → {llm, tool, session, context, trace}`；反向依赖被禁止。
+**设计原则**：循环的控制权、终止条件、异常降级策略全部留在自己的代码里，不交给框架黑盒。
 
 ---
 
-## 3. 环境要求与快速开始
+## 二、运行方式
 
-### 3.1 环境要求
+### 2.1 环境要求
 
 | 项 | 版本 |
 |---|---|
-| JDK | 17 |
-| Maven | 3.8+ |
-| IDEA | 2022.3 或更新 |
+| JDK | 17 及以上 |
+| Maven | 3.8 及以上 |
+| 操作系统 | Windows / macOS / Linux 均可 |
 
-### 3.2 用 IDEA 打开工程
-
-1. `File → Open`，选中 `pom.xml` → `Open as Project`；
-2. Maven 面板 `Reload All Maven Projects`；
-3. `File → Project Structure → Project`，SDK 选 17，Language level 选 17；
-4. 期望：`src/main/java`、`src/test/java` 变蓝，依赖里有 jackson/slf4j/logback/junit，**零红标**。
-
-### 3.3 关键 `pom.xml` 片段
-
-```xml
-<properties>
-  <maven.compiler.release>17</maven.compiler.release>
-  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-</properties>
-
-<dependencies>
-  <dependency>
-    <groupId>com.fasterxml.jackson.core</groupId>
-    <artifactId>jackson-databind</artifactId>
-    <version>2.17.2</version>
-  </dependency>
-  <dependency>
-    <groupId>org.slf4j</groupId>
-    <artifactId>slf4j-api</artifactId>
-    <version>2.0.13</version>
-  </dependency>
-  <dependency>
-    <groupId>ch.qos.logback</groupId>
-    <artifactId>logback-classic</artifactId>
-    <version>1.5.6</version>
-  </dependency>
-  <dependency>
-    <groupId>org.junit.jupiter</groupId>
-    <artifactId>junit-jupiter</artifactId>
-    <version>5.10.2</version>
-    <scope>test</scope>
-  </dependency>
-</dependencies>
-
-<build>
-  <plugins>
-    <plugin>
-      <groupId>org.apache.maven.plugins</groupId>
-      <artifactId>maven-surefire-plugin</artifactId>
-      <version>3.2.5</version>
-    </plugin>
-    <plugin>
-      <groupId>org.apache.maven.plugins</groupId>
-      <artifactId>maven-shade-plugin</artifactId>
-      <version>3.5.3</version>
-      <executions>
-        <execution>
-          <phase>package</phase>
-          <goals><goal>shade</goal></goals>
-          <configuration>
-            <transformers>
-              <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                <mainClass>com.example.miniagent.cli.Main</mainClass>
-              </transformer>
-            </transformers>
-          </configuration>
-        </execution>
-      </executions>
-    </plugin>
-  </plugins>
-</build>
-```
-
-### 3.4 四条入口
+### 2.2 构建
 
 ```bash
-# 1) 跑全部测试
-mvn clean test
-
-# 2) 打可执行 jar
 mvn clean package
-
-# 3) 控制台模式
-java -jar target/mini-agent-1.0.0.jar
-
-# 4) 简易前端（推荐用于演示）
-#    IDEA 里 Run：src/main/java/com/example/miniagent/cli/WebMain.java
-#    浏览器打开 http://localhost:8080（换端口：Program arguments 填 8081）
 ```
 
-### 3.5 mock 模式说明
+产物：`target/miniagent-1.0.0.jar`（文件名以 `pom.xml` 中的 `artifactId` 与 `version` 为准），已通过 `maven-shade-plugin` 打成包含全部依赖的可执行 jar。
 
-- **判定规则**：`agent.properties` 的 `apiKey` 为空（或命令行带 `--mock`）时，`AppFactory` 装配
-  `llm/MockLlmClient`，全程不发起网络请求。
-- **用途**：无网络/无 key 环境下演示循环与工具链路。
-- ★ **重要行为**：`MockLlmClient` **按顺序返回预置脚本**，**不解析输入、不做意图识别**。
-  因此 mock 下会出现「问算术回待办」这类**答非所问**，这不是缺陷，而是脚本被逐条消费
-  （脚本耗尽后重复最后一条）。
-- **两条使用约定**：
-    1. **不要用 mock 模式的回答内容判断会话隔离或追问效果**——回答与输入无关；
-       这类结论以 `AppFactoryTest` / `EndToEndScenarioTest` 为准；
-    2. 若演示要「问什么答什么」，请填真实 `apiKey`（走 `OpenAiLlmClient`），
-       或启用 `cli/DemoLlmClient`（关键词路由演示 LLM，由 `WebMain` 反射注入）。
+### 2.3 启动
 
----
+```bash
+java -jar target/miniagent-1.0.0.jar
+```
 
-## 4. 配置说明（`src/main/resources/agent.properties`）
+启动后会打印模型名、已注册工具清单、当前会话 id。
+
+### 2.4 两种运行模式
+
+配置在 `src/main/resources/agent.properties` 中，关键在 `apiKey`：
+
+| 模式 | 条件 | 行为 |
+|---|---|---|
+| **Mock 模式**（默认） | `apiKey` 为空或等于 `mock` | 使用 `MockLlmClient`，按预置脚本返回响应，**无需联网、无需密钥**，用于演示与测试 |
+| **真实模型模式** | `apiKey` 填入有效值 | 使用 `OpenAiLlmClient`，调用 OpenAI 兼容接口 |
+
+启用真实模型只需填写三项：
 
 ```properties
-baseUrl=https://api.openai.com/v1
-apiKey=
+baseUrl=https://api.openai.com
+apiKey=sk-xxxxxxxxxxxxxxxx
 model=gpt-4o-mini
-maxLoopTurns=6
-maxContextTurns=10
-maxContextChars=8000
-retryCount=2
-timeoutSeconds=30
 ```
 
-| 字段 | 含义 | 默认值 | 非法/缺失时行为 |
-|---|---|---|---|
-| `baseUrl` | LLM 接口基址（OpenAI 兼容，带 `/v1`） | `https://api.openai.com/v1` | 用默认值 + `WARN` |
-| `apiKey` | 鉴权 key；**留空即 mock 模式** | 空 | 空值合法 |
-| `model` | 模型名，写进请求体 | `gpt-4o-mini` | 用默认值 |
-| `maxLoopTurns` | **单次 `run()`** 内最大「LLM 决策 + 工具执行」轮数 | `6` | 非数字或 ≤0 → 回退默认 |
-| `maxContextTurns` | 送入 LLM 的最大历史轮数（近窗） | `10` | 同上 |
-| `maxContextChars` | context 字符上限，超出触发**基础压缩** | `8000` | 同上 |
-| `retryCount` | LLM 调用失败的重试次数（不含首次） | `2` | 同上 |
-| `timeoutSeconds` | 单次 LLM 请求超时秒数 | `30` | 同上 |
+> `baseUrl` 指向任何 OpenAI 兼容服务（如自建网关、vLLM、Ollama 的兼容层）均可，客户端会请求 `{baseUrl}/v1/chat/completions`。
 
-> 承载类 `domain/AgentConfig`；读取与校验在 `cli/AppFactory`。改配置后**必须重跑 `mvn clean package`**。
+### 2.5 命令行指令
+
+| 指令 | 作用 |
+|---|---|
+| 直接输入文字 | 与当前会话对话 |
+| `:help` | 打印指令说明 |
+| `:new <userId>` | 为指定用户新建会话，创建后自动切换过去 |
+| `:switch <sessionId>` | 切换到指定会话，并显示该会话最近 5 条消息摘要 |
+| `:list` | 列出当前用户的所有会话（id、消息数、最近一条内容摘要） |
+| `:history` | 打印当前会话的全部消息（类型 + 内容摘要） |
+| `:trace` | 打印当前会话的工具调用记录（工具名、状态、耗时） |
+| `:exit` / `:quit` | 退出 |
+
+任意指令输错或抛出异常都不会导致程序退出，会打印提示并继续接受输入。
+
+### 2.6 多会话演示（对应需求场景）
+
+目标：验证「用户 A 的两个窗口 = 两个独立 session，互不影响且可随时接续」。
+
+按顺序输入：
+
+```
+:new A
+帮我查一下上海的天气
+记个待办：写周报
+:new A
+帮我写一份周报大纲
+记个待办：准备周会
+:list
+:switch <第一个窗口的 sessionId>
+我刚才记了什么待办？
+```
+
+预期结果：
+
+- `:list` 显示同一用户下有两个会话，消息数各自独立；
+- 两个窗口各记各自的待办，切回第一个窗口追问时，不会看到第二个窗口的待办；
+- 切回后能正常承接该窗口之前的历史继续对话。
 
 ---
 
-## 5. 工具清单表
+## 三、系统设计
 
-注册表 `tool/ToolRegistry` 当前注册 **4 个工具**。每个工具都实现 `tool/Tool`：
-`name()` / `description()` / `parametersSchema()` / `execute(Map<String,Object>) → ToolResult`。
-
-| 工具名 | 描述 | 参数 Schema | 示例调用 |
-|---|---|---|---|
-| `calculator` | 四则运算表达式计算 | `{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}` | `{"expression":"(12+8)*3/5"}` |
-| `search` | 检索资料（**mock**） | `{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}` | `{"query":"Java 17 新特性"}` |
-| `weather` | 查询城市天气（**mock 数据源**） | `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}` | `{"city":"上海"}` |
-| `todo` | 会话内待办增/查 | `{"type":"object","properties":{"op":{"type":"string"},"item":{"type":"string"}},"required":["op"]}` | `{"op":"add","item":"写周报"}` |
-
-**Schema 如何驱动决策**：`llm/OpenAiLlmClient` 把全部工具的 `name + description + parametersSchema`
-注入 system 消息，并写明输出协议；模型据此选 `tool_call.name` 与 `arguments`。
-Runtime 只按名字查表、执行、回填，**不做关键字硬匹配**（`SimpleRouter` 仅在无法解析协议对象时兜底）。
-
-> 参数名以各类 `parametersSchema()` 的实际返回为准（`ToolRegistryTest` 内有断言）。
-
----
-
-## 6. 循环流程说明
+### 3.1 分层架构
 
 ```
-run(sessionId, input)
- ① 装配：SessionManager.get(sessionId) → ContextManager.build(session, input) → messages
- ② 问 LLM：llmClient.chat(messages) → OutputParser.parse(raw) → { thought, tool_call, final_answer }
- ③ 决策：final_answer != null → 立即返回        ← 终止条件 A
-        tool_call != null    → registry.find(name) → execute(args) → 工具结果回填
- ④ 回填后回到 ①，进入下一轮                     ← 循环条件
+┌──────────────────────────────────────────────────────┐
+│  cli        Main（命令行交互） / AppFactory（依赖装配）  │
+├──────────────────────────────────────────────────────┤
+│  runtime    AgentRuntime（主循环 / 决策 / 终止 / 兜底） │
+├────────────┬────────────┬────────────┬───────────────┤
+│  context   │    llm     │    tool    │    trace      │
+│ 上下文集装  │  模型调用   │ 工具注册与  │  调用记录      │
+│ 与压缩     │  与输出解析 │  执行       │  与日志        │
+├────────────┴────────────┴────────────┴───────────────┤
+│  session    SessionManager / SessionStore（内存·文件） │
+├──────────────────────────────────────────────────────┤
+│  domain     Message / ToolCall / ToolResult / Session… │
+└──────────────────────────────────────────────────────┘
 ```
 
-| 终止原因 | 触发点 | 返回内容 | trace |
-|---|---|---|---|
-| **A 正常终止** | 任一决策轮 `final_answer != null` | 该原文 | `status=OK` |
-| **B 轮次超限** | 累计轮数达 `maxLoopTurns` | 兜底文案 | `status=MAX_TURNS` |
-| **C LLM 失败** | 重试 `retryCount` 次后仍抛 `LlmException` | 兜底文案 | `status=ERROR` |
+**依赖方向**：`cli → runtime → {context, llm, tool, session, trace} → domain`。
+下层不反向依赖上层，`runtime` 只通过接口使用其余模块，便于替换实现（例如把真实模型换成脚本化模型做测试）。
 
-★ **排错必读**：`run()` 一拿到 `final_answer` 就立刻返回，因此
-**一次 `run()` 消耗的脚本/请求条数 = 本次工具调用次数 + 1**；
-多写的 `final_answer` 会被**下一次 `run()` 吃掉**，造成脚本错位。
+### 3.2 包与类清单
 
----
-
-## 7. Session 与 Context 说明
-
-### 7.1 Session
-
-- 结构（`domain/Session`）：`sessionId` / `userId` / `messages` / `contextSummary` / `turnCount` / `createdAt`。
-- 门面（`session/SessionManager`）：`get(sessionId)`、`save(session)`、`getOrCreate(sessionId, userId)`、
-  `createSession(userId)`、`listByUser(userId)`、`appendMessage(sessionId, message)`。
-- 隔离机制：以 `sessionId` 为键，一会话一份 `messages`。CLI 的 `:new <userId>` **自造新 sessionId**
-  （`s-` + UUID 前 8 位），因此同一 `userId` 连开两次得到**两个不同会话**。
-- 接续：`session/FileSessionStore` 把会话 JSON 落盘到 `sessions/`，进程重启后仍可列举与切回。
-- 双窗口：`:new A` 两次 → 两个 sessionId，各自只见自己的消息（**消息级隔离已通过测试**）。
-
-### 7.2 Context：哪些信息入 context，为什么
-
-| # | 放入内容 | 理由 |
+| 包 | 主要类 | 职责 |
 |---|---|---|
-| 1 | system 提示（协议 + 全部工具 name/description/schema） | 让 LLM 能**基于 Schema 自主决策** |
-| 2 | 最近 `maxContextTurns` 轮 user/assistant 消息 | 支持**纯对话追问** |
-| 3 | 本轮 user 输入 | 必须入 |
-| 4 | 本轮的 `tool_call` / `tool_result` 消息对 | 支持**带工具追问**（"那明天呢？"需看到刚查过的天气） |
-| 5 | `contextSummary` | 被裁掉的早期轮次以摘要保留要点，**记住之前状态** |
+| `domain` | `Role`、`MessageType`、`Message`、`ToolCall`、`ToolResult`、`TraceRecord`、`Session`、`AgentConfig` | 纯数据模型，无业务逻辑 |
+| `tool` | `Tool`、`ToolSpec`、`ToolException`、`ToolRegistry`、`CalculatorTool`、`SearchTool`、`WeatherTool`、`TodoTool`、`ToolRegistries` | 工具契约、注册表、四个具体工具 |
+| `llm` | `ChatMessage`、`LlmClient`、`LlmException`、`LlmResponse`、`OutputParser`、`OpenAiLlmClient`、`MockLlmClient` | 模型接入与输出解析 |
+| `session` | `SessionStore`、`InMemorySessionStore`、`FileSessionStore`、`SessionManager` | 会话隔离与持久化 |
+| `context` | `ContextManager`、`ContextCompressor` | 上下文组装、裁剪、压缩 |
+| `runtime` | `AgentRuntime` | 主循环、决策路由、工具执行、终止与异常处理 |
+| `trace` | `TraceLogger` | 工具调用 trace 与决策日志 |
+| `cli` | `Main`、`AppFactory` | 入口交互与依赖装配 |
 
-**不入 context 的**：trace 记录、完整历史原始消息（只保留「摘要 + 近窗」）、日志文本。
+### 3.3 主循环（核心链路）
 
-**压缩策略（基础实现）**：轮数超 `maxContextTurns` 或字符数超 `maxContextChars` 时，
-`context/ContextCompressor` 把被裁早期轮次压成 `contextSummary` 写回 `Session`，
-并调用 `TraceLogger.logContextCompress(...)` 留痕；**不做** LLM 二次摘要等复杂压缩。
+`AgentRuntime.doRun(sessionId, userInput)` 是整个系统的中枢，对应题目要求的四步：
 
----
+```
+第 1 步 接收用户输入
+  取会话（不存在则创建） → 把输入作为一条 USER_INPUT 消息追加进会话并保存
 
-## 8. 异常处理清单（六类）
+第 2 步 判断：直接回复 or 调用工具
+  组装上下文（见 3.5） → 调用 LLM → 解析输出
+  归一化成两个判断：有无有效工具调用 / 有无有效最终答案
+    ├─ 有答案、无调用  → 直接回复，结束
+    ├─ 有调用          → 进入第 3 步
+    └─ 两者都没有      → 输出无效，纠正一次或放弃
 
-| # | 异常 | 场景 | 应对 | 用户可见结果 |
-|---|---|---|---|---|
-| 1 | `llm/LlmException` | 网络不可达、401/429、读超时 | 按 `retryCount` 重试，仍失败则**终止本轮** | 兜底文案 + `status=ERROR` |
-| 2 | LLM 输出**不符合协议** | 非 JSON / 字段残缺 | 先尝试提取协议对象；失败则整段当 `final_answer` 返回 | 降级为直接回答，不崩 |
-| 3 | **工具名不存在** | 幻觉出未注册工具 | `find()` 返回空 → 生成 `tool_result("unknown tool: x")` **回填给 LLM** | 模型自行纠正 |
-| 4 | `tool/ToolException` | 表达式非法、缺 `city` | 捕获后转成**错误文本回填**，不抛到 CLI | 模型改参数重试 |
-| 5 | **配置缺失/非法** | 缺字段、数值越界 | 启动期校验 + 默认值兜底 + `WARN` | 仍可启动 |
-| 6 | **会话持久化 IO 异常** | 目录不可写、JSON 损坏 | 捕获并记 `ERROR`，**降级为内存态** | 会话仍可用 |
+第 3 步 调用工具
+  查注册表 → 校验参数 → 执行 → 兜住异常 → 统一成 ToolResult
+  把 TOOL_CALL 与 TOOL_RESULT 成对写入会话 → 记录 trace
 
-> 达到 `maxLoopTurns` 属**正常终止**（条件 B），不抛异常。
+第 4 步 判断：继续 or 返回
+  判四条终止线 → 都不满足则回到第 2 步继续循环
+```
 
----
+### 3.4 决策与终止
 
-## 9. Trace / 日志说明
+**决策权交给模型，代码只做归一化与分流。** 代码不做关键词匹配，而是把工具清单和输出格式讲清楚，让模型自己选；模型输出回来后只归纳成三种状态。
 
-| 类型 | 载体 | 内容 |
+**四条终止条件**，保证任何路径都有返回值：
+
+| 编号 | 条件 | 返回内容 |
 |---|---|---|
-| 内存 trace | `trace/TraceLogger` | `TraceRecord`：`sessionId` / `turn` / `toolName` / `status` / `latencyMs` |
-| 文本日志 | logback → **`logs/agent.log`** | 运行期 INFO/WARN/ERROR，含工具调用与错误 |
+| a | 拿到最终答案 | 模型答案 |
+| b | 循环轮次达到 `maxLoopTurns` | 「已达最大轮次（N），目前掌握的信息：…」+ 最后一次工具结果 |
+| c | 连续 2 次输出无法解析 | 「LLM 输出格式异常，请重试」 |
+| d | 连续 2 次工具执行失败 | 「工具反复执行失败：…」+ 最后一次错误 |
 
-`TraceLogger` 对外方法：`logTrace`、`logTurn`、`logContextCompress`、`bySession`、`all`、
-`allTurns`、`turnsBySession`、`countByStatus`、`exportToJson`。
+另有一条隐式兜底：LLM 调用异常直接收敛成一句友好提示，不进入循环体。
 
-**日志示例行**：
+> 终止也要带信息。超限时不只说"我放弃了"，必须把最后一次工具结果一并交出，便于用户判断进行到哪一步。
 
-```
-2026-12-15 16:30:12,345 INFO  c.e.m.trace.TraceLogger - trace session=s-1a2b3c4d turn=1 tool=weather status=OK latencyMs=42
-2026-12-15 16:31:02,101 WARN  c.e.m.runtime.AgentRuntime - maxLoopTurns=6 reached, fallback to default answer
-```
+### 3.5 工具系统
 
-**如何查看**：
+**工具契约**：每个工具实现四个要素 —— `name()`、`description()`、`parametersSchema()`、`execute(arguments)`。描述与 Schema 是模型决策的**唯一依据**，因此必须准确、机器可读。
 
-```powershell
-Get-Content .\logs\agent.log -Tail 30 -Wait
-Select-String -Path .\logs\agent.log -Pattern "tool=weather|tool=todo|status=ERROR"
-```
+**注册机制**：
 
----
+- `ToolRegistry.register()` 校验空名与重名，冲突时抛 `IllegalArgumentException`，把问题挡在启动阶段；
+- 内部用 `LinkedHashMap` 保存，保证工具清单顺序稳定，便于复现与排查；
+- `toLlmSchemaJson()` 把全部工具序列化成 `[{name, description, parameters}]`，随请求一起发给模型。
 
-## 10. 测试说明
+**四个工具**：
 
-### 10.1 命令
-
-```bash
-mvn clean test                                       # 全量
-mvn test -Dtest=CalculatorToolTest                   # 单类
-mvn test -Dtest=ToolRegistryTest#registry_exposes_schema   # 单方法
-```
-
-报告位置：`target/surefire-reports/`。
-
-### 10.2 用例清单（TC1–TC8）
-
-| 编号 | 测试类 | 覆盖点 |
-|---|---|---|
-| TC1 | `ToolRegistryTest` | 注册、按名查找、三要素非空、未知工具返回空 |
-| TC2 | `CalculatorToolTest` | 四则/括号、非法表达式抛 `ToolException` |
-| TC3 | `SearchWeatherToolTest` | search / weather 的 mock 行为、缺参数报错 |
-| TC4 | `OutputParserTest` | 三要素提取、`tool_call=null`、非 JSON 降级 |
-| TC5 | `SessionIsolationTest` | 会话增删改查、同 userId 多会话互不干扰、落盘回读 |
-| TC6 | `ContextCompressorTest` | 轮次裁剪、字符超限摘要、摘要进 context |
-| TC7 | `RuntimeLoopTest` | 循环四步、终止 A/B/C、多工具链、trace |
-| TC8 | `EndToEndScenarioTest` | 双窗口独立 + 接续 + 追问 + 待办隔离 |
-| 补充 | `AppFactoryTest` | 装配、`:new` 生成新会话 |
-| 支撑 | `testsupport/TestAccess` | 反射访问包内私有成员 |
-
-### 10.3 当前状态（基线）
-
-```
-Tests run: 78, Failures: 0, Errors: 0, Skipped: 1
-BUILD SUCCESS
-```
-
-`Skipped: 1` = `EndToEndScenarioTest.todo_data_is_isolated_when_wrapped`，
-因**已知限制 #9** 被 `@Disabled` 挂起。
-
-### 10.4 手工验收（Web 端）
-
-Run `cli/WebMain.java` → 浏览器 `http://localhost:8080`。
-**判读提醒**：mock 模式下**不要**用回答内容判断隔离与追问——只把「工具是否被调用」
-（日志 `tool=` 行、`sessions/` 落盘）和「待办清单内容」当作前端证据；其余结论以测试为准。
-
----
-
-## 11. 已知限制
-
-| # | 限制 | 影响 | 性质 |
+| 工具 | 参数（必填加粗） | 行为 | 是否幂等 |
 |---|---|---|---|
-| 1 | `search` 为 mock，不联网 | 检索答案不真实 | 题目允许 |
-| 2 | `weather` 为 mock 数据源 | 天气固定 | 题目允许 |
-| 3 | context 压缩为基础实现 | 超长会话语义保真度有限 | 题目明确不实现复杂压缩 |
-| 4 | **`TodoTool` 待办数据未按会话隔离** | 会话 A 能读到 B 的待办 | **缺陷 #9**（对应用例 `@Disabled`） |
-| 5 | **`ToolRegistries.defaultRegistry()` 复用工具实例** | 多次取注册表时状态互污染 | **缺陷 #10** |
-| 6 | 无并发写保护、无鉴权 | 仅适用于单进程演示 | MVP 范围 |
-| 7 | trace 只到工具级 | 无 token 用量分析 | MVP 范围 |
-| 8 | 未实现 `read_docs` / `time` 工具 | 无文档读取 | 题目允许自选，**不构成缺项** |
-| 9 | 前端 v1 的 `/api/trace` 返回空列表 | 浏览器看不到 trace | v2 接 `bySession` |
-| 10 | **mock 模式为顺序应答** | mock 下回答与输入无关 | 设计行为，见 §3.5 |
+| `calculator` | **expression** | 递归下降解析四则运算与括号，不使用脚本引擎 | 幂等（只读） |
+| `search` | **query**、topN | 离线 mock 数据检索，未命中返回「未找到相关结果」 | 幂等（只读） |
+| `weather` | **city** | mock 天气查询，未收录城市返回默认文本 | 幂等（只读） |
+| `todo` | **action**（add/list）、content、scopeKey | 待办新增与列出，**唯一有状态**的工具 | **非幂等**（add 会新增一条） |
 
----
+**三层防御**（都在 `doRun` 内完成，任一层都不向上抛异常）：
 
-## 12. 项目结构与类清单
-
-```
-mini-agent/
-├── pom.xml
-├── README.md
-├── .gitignore
-├── sessions/                      # 会话落盘（运行后生成，不入库）
-├── logs/                          # agent.log（运行后生成，不入库）
-└── src/
-    ├── main/
-    │   ├── java/com/example/miniagent/
-    │   │   ├── domain/            # 数据模型（无依赖）
-    │   │   ├── tool/              # 工具与注册表
-    │   │   ├── llm/               # LLM 客户端与输出解析
-    │   │   ├── session/           # 会话与存储
-    │   │   ├── context/           # 上下文装配与压缩
-    │   │   ├── runtime/           # ★核心循环
-    │   │   ├── trace/             # 链路记录
-    │   │   └── cli/               # 入口与装配（含 Web 演示）
-    │   └── resources/
-    │       ├── agent.properties
-    │       ├── logback.xml
-    │       └── web/index.html     # 简易前端单页（原生 JS，无 CDN）
-    └── test/java/com/example/miniagent/
-        ├── testsupport/TestAccess.java
-        └── （TC1~TC8 + AppFactoryTest）
-```
-
-| 包 | 类 | 职责 |
+| 层 | 情况 | 处理 |
 |---|---|---|
-| domain | Role / MessageType / Message / ToolCall / ToolResult / TraceRecord / Session / AgentConfig | 共享数据模型 |
-| tool | Tool / ToolSpec / ToolException / ToolRegistry / CalculatorTool / SearchTool / WeatherTool / TodoTool / ToolRegistries | 工具与注册表 |
-| llm | ChatMessage / LlmClient / LlmException / LlmResponse / OutputParser / OpenAiLlmClient / MockLlmClient | 模型调用与协议解析 |
-| session | SessionStore / InMemorySessionStore / FileSessionStore / SessionManager | 会话与落盘 |
-| context | ContextManager / ContextCompressor | 上下文装配与压缩 |
-| runtime | AgentRuntime / SimpleRouter | ★四步循环与决策 |
-| trace | TraceLogger | trace 记录与查询 |
-| cli | Main / AppFactory / SessionScopedTodoTool / **WebMain / WebServer / WebChatService / DemoLlmClient** | 入口、装配与 Web 演示 |
+| ① 查注册表 | 工具名不存在 | 返回「未知工具 xxx，可用工具：a,b,c」，让模型改道 |
+| ② 参数校验 | 必填参数缺失 | 返回「缺少必填参数 xxx」，**不进入执行体** |
+| ③ 执行 | 工具抛 `ToolException` / 其他运行时异常 / 返回 null | 统一转成 `ToolResult.fail(...)` |
 
----
+> 核心思想：**工具层的所有失败都不往外抛，一律降级成 `success=false` 的工具结果写回会话**。程序不崩，模型拿到错误说明后自己决定重试、换工具还是解释给用户。
 
-## 13. LLM 输出协议
+### 3.6 LLM 接入与输出解析
+
+**输出协议**：约定模型每次只输出一行 JSON。
 
 ```json
-{"thought":"先算一下","tool_call":{"name":"calculator","arguments":{"expression":"(12+8)*3/5"}},"final_answer":null}
+{"thought":"思考过程","tool_call":{"name":"工具名","arguments":{}},"final_answer":null}
 ```
 
-- 需要工具：`tool_call` 非 null，`final_answer` 为 null；
-- 直接回答：`tool_call` 为 null，`final_answer` 为回答文本。
+不需要工具时 `tool_call` 为 `null`、`final_answer` 填回答内容；需要工具时 `final_answer` 为 `null`，一次只调一个工具。
+
+**为什么用 JSON 文本约定而不是原生 function calling**：不依赖具体模型是否支持工具调用特性，换任何 OpenAI 兼容服务都能跑，协议完全由自己掌控。
+
+**`OutputParser` 的容错顺序**（先宽松提取，再严格校验）：
+
+1. 去首尾空白，剥离 ```json 围栏；
+2. 截取「第一个 `{` 到最后一个 `}`」之间的片段，挡住模型前后的解释文字；
+3. 仍失败则做一次宽松修复（单双引号、尾随逗号）后重试；
+4. 仍失败才判定不可解析，抛 `LlmException`；
+5. 解析成功后做语义校验：工具名为空白视为没调工具；参数缺失补空 Map；答案空白视为没有答案。
+
+> 顺序不能反。先严格后宽松会漏掉大量本来能用的输出，而模型的输出本来就不严格。
+
+**两种客户端**：
+
+- `OpenAiLlmClient`：JDK `HttpClient` 同步调用，超时取配置项，失败按 `retryCount` 重试，非 200 时把状态码与响应片段带进异常；
+- `MockLlmClient`：按预置脚本依次返回响应，并记录收到的全部请求消息。这是**所有测试能可复现的前提**。
+
+### 3.7 Session 与持久化
+
+**隔离机制**：每个窗口对应一个 `sessionId`，不同 id 对应**不同的消息列表实例**，物理上是两份数据，结构上不可能串。
+
+**存储实现**：
+
+| 实现 | 特征 |
+|---|---|
+| `InMemorySessionStore` | `ConcurrentHashMap`，进程内有效，用于测试 |
+| `FileSessionStore` | 每个会话序列化为 `./sessions/{sessionId}.json`，惰性加载 + 内存缓存，**支持关掉程序后再接续** |
+
+**写穿策略**：每次追加消息后立即保存。简单、断电不丢，代价是写入频繁（本地单用户场景可接受）。
+
+**容错**：会话文件损坏时记 WARN 日志并按新会话处理，不让异常穿透到命令行界面。
+
+> **存储是唯一真相，内存里的对象只是视图。** 因此每次使用前重新按 id 取，不缓存引用——`FileSessionStore` 落盘再读回可能产生新对象。
+
+### 3.8 Memory 的召回时机与放置方式
+
+这是本项目的设计重点，分四个问题讲清。
+
+#### （1）记忆存在哪：三层，位置完全不同
+
+| 层 | 存储位置 | 生命周期 | 谁读它 |
+|---|---|---|---|
+| ① 对话历史 | `Session.messages`（内存对象 + `sessions/*.json`） | 跟会话走，可跨进程重启 | `ContextManager.build` |
+| ② 压缩摘要 | `Session.contextSummary` | 随会话一起持久化 | `ContextManager.build` |
+| ③ 工具内部状态 | 工具实例自己的字段（如 `TodoTool` 的待办表） | **仅 JVM 内存，重启即丢** | 只有该工具自身 |
+
+**必须强调**：模型侧零记忆。所谓"它记得上一轮"，是 ①② 每轮被重新拼进请求造成的效果。因此"存得下"是"发得出"的前提，会话存储与上下文管理必须配套。
+
+#### （2）召回时机：每轮循环重新拼，不复用
+
+```
+doRun 循环第 N 轮
+   │
+   ├─ context.build(session, systemPrompt)      ← 召回发生在这里
+   │      ├─ ① 先压缩：可能把旧消息折叠进 contextSummary 并从 messages 删除
+   │      ├─ ② 组装：system → 摘要 → 业务消息逐条映射
+   │      ├─ ③ 条数裁剪
+   │      ├─ ④ 字符裁剪
+   │      └─ ⑤ 工具调用/结果成对性兜底
+   │
+   ├─ llm.chat(上下文, 工具清单)
+   ├─ 解析 → 调工具 → 结果写回 session（会话变了）
+   │
+   └─ 回到循环头 → 再次 build（此时会话多了 3 条：思考、调用、结果）
+```
+
+三个必然结论：
+
+1. **每轮都重新拼，不缓存**。因为会话在同一轮内被写入了新消息，缓存会拿到过期的上下文；
+2. **"改会话"等价于"改下一轮上下文"**，不需要额外同步机制；
+3. **召回只发生在 `build` 一处**，没有第二个入口，因此行为可预测、可测试。
+
+新建会话或程序重启时，召回从存储层加载：`FileSessionStore` 惰性读盘，把该 id 的 `messages` 与 `contextSummary` 恢复出来，下一次 `build` 即可继续使用。
+
+#### （3）放置方式：三段结构，顺序固定
+
+| 位置 | 内容 | 说明 |
+|---|---|---|
+| 第 0 条 | `system`：角色说明 + 工具清单（名称/描述/参数 Schema）+ 输出格式约定 | 规则本身，**不参与任何裁剪** |
+| 第 1 条 | `system`：「历史摘要」+ `contextSummary`（仅在非空时插入） | 让被折叠的旧信息以低成本形式继续存在 |
+| 第 2 条起 | 业务消息，按会话顺序逐条映射 | 见下表 |
+
+**五种消息类型的映射规则**：
+
+| `MessageType` | 映射为 | 处理策略 | 理由 |
+|---|---|---|---|
+| `USER_INPUT` | `user` | 原文保留 | 全文主线，一切指代的对象 |
+| `THOUGHT` | `assistant`，加「[思考]」前缀 | **预算紧张时第一个被丢** | 服务推理连贯，不服务事实准确 |
+| `TOOL_CALL` | `assistant`，「调用 xx 工具，参数 …」 | 必须与结果成对 | 支撑"带工具追问" |
+| `TOOL_RESULT` | `tool`，「结果：…」 | 必须与调用成对，超长截断并加标记 | 结果可能极长，全量塞入会吃光预算 |
+| `FINAL_ANSWER` | `assistant` | 保留 | 供后续追问指代 |
+
+**裁剪优先级**（三条规则，前面是硬约束）：
+
+```
+成对性（不可协商） > 保留当前问题（不可协商） > 丢思考过程 > 丢最旧的历史
+```
+
+1. **成对性**：切分阶段就把「`TOOL_CALL` + 紧随的 `TOOL_RESULT`」合成一个不可分割单元，落单的调用或结果**直接丢弃**，后续所有删除都以单元为单位。这样结构上不可能产生孤立结果。
+2. **条数**：单元数超过 `maxContextTurns` 时，从最旧的删。
+3. **字符**：超过 `maxContextChars` 时，**先只删 `THOUGHT`**（从最旧的删），仍超才删最旧单元，但**至少保留一个**，否则模型不知道在答什么。
+
+> 为什么成对性不可协商：若只留下"我调了天气工具"而结果被裁掉，模型会看到自己有调用却拿不到结果，然后自己编一个温度出来。这不是笔误，是上下文不一致导致的必然幻觉。
+
+#### （4）哪些信息进上下文（取舍标准）
+
+| 信息 | 是否进入 | 理由 |
+|---|---|---|
+| 用户输入 | 必进 | 主线，指代的对象 |
+| 工具调用 | 必进 | 支撑带工具追问，也让模型知道自己调过什么 |
+| 工具结果 | 进，但截断 | 保留开头足以判断，全量会吃光预算 |
+| 思考过程 | 有条件进 | **唯一"存在但可随时丢"的类型** |
+| 系统指令 | 每轮都进，不裁 | 它是规则，不是内容 |
+| 历史摘要 | 有则进 | 被折叠信息的低成本存在形式 |
+| 脏数据（空消息、无类型） | **入口就过滤** | 不进入任何后续环节 |
+
+判断标准一句话：**能支撑"追问准确"的信息优先留，只支撑"读起来连贯"的信息优先丢。**
+
+#### （5）压缩机制
+
+**为什么压缩在裁剪之前**：压缩是"信息换形式"（原文变摘要，信息还活着），裁剪是"信息真丢掉"。先压缩，旧信息至少以摘要形式活下来；先裁剪，它们就彻底没了。
+
+**压缩流程**：
+
+1. 触发判定：消息条数或总字符数超阈值；
+2. 划出保留窗口（最近 `maxContextTurns` 条）原样保留；
+3. 折叠窗口外的旧消息为一句摘要（保留"用户问过什么、调了什么工具、得到什么结论"，不留原文）；
+4. 并入 `contextSummary`（保留最近一段，超出从头截断），**不覆盖**已有摘要；
+5. 从 `messages` 删除已折叠部分；
+6. 记 DEBUG 日志（删了几条、摘要现在多长）。
+
+**折叠时同样遵守成对性**，不能把一对拆开只折一半。
+
+#### （6）追问为什么能成立
+
+追问不是独立功能，是上述机制的自然结果：
+
+| 追问类型 | 例子 | 成立条件 |
+|---|---|---|
+| 纯对话追问 | 「那明天呢？」 | 上一轮的「用户输入 + 最终答案」仍在上下文中，模型自行补全指代 |
+| 带工具追问 | 「刚才那个结果再算一遍」 | 上一轮的「工具调用 + 工具结果」**这一对完整保留** |
+
+第二行正是成对性规则存在的真正原因：**它是"带工具追问"能答对的技术前提，不是整洁问题，是正确性问题。**
+
+### 3.9 两个"轮次上限"不要混
+
+| | 循环轮次上限 `maxLoopTurns` | 上下文条数上限 `maxContextTurns` |
+|---|---|---|
+| 管什么 | 单次请求内最多循环几圈 | 每次发给模型的历史有多长 |
+| 作用范围 | 用完即弃，只影响这一问 | 影响长期记忆的宽度 |
+| 超了怎样 | 强制收敛，返回「已达上限 + 已知信息」 | 旧消息被裁掉或折进摘要 |
+| 目的 | 防模型反复调同一工具导致不退出 | 防上下文膨胀、成本失控 |
+
+一个是**控制流的安全阀**，一个是**数据量的预算**，都存在，不能互相替代。
+
+### 3.10 可观测性
+
+**两类记录，双写去向**：
+
+| 记录类型 | 内容 | 用途 |
+|---|---|---|
+| 工具调用 trace | 会话、轮次、工具名、入参、结果、成功与否、耗时、错误 | 定位"这个工具到底失败在哪" |
+| 决策日志 | 会话、轮次、走了哪个分支、原因 | 定位"这轮为什么没调工具" |
+
+**双写**：内存列表供测试断言，日志文件（`logs/agent.log`）供人工排查。日志级别约定：工具成功 INFO、工具失败 WARN、解析异常与轮次超限 ERROR、上下文压缩 DEBUG。
+
+### 3.11 异常处理清单
+
+| 异常场景 | 归类 | 处理方式 |
+|---|---|---|
+| 模型调用失败（重试耗尽） | 模型救不了 | 收敛成一句友好提示返回，不抛到调用方 |
+| 输出无法解析 | 模型可自救 | 追加一条格式提醒，给模型一次改正机会；连续 2 次则放弃 |
+| 工具名不存在 | 模型可自救 | 返回可用工具清单，让模型改道 |
+| 必填参数缺失 | 模型可自救 | 返回明确的校验失败说明，不进入执行体 |
+| 工具执行抛异常 / 返回 null | 模型可自救 | 转成 `ToolResult.fail`，回灌给模型自行决策 |
+| 循环轮次超限 | 模型救不了 | 返回「已达最大轮次 + 已知信息」 |
+| 会话文件损坏 | 环境问题 | 记 WARN，按新会话处理，不穿透到界面 |
+
+**贯穿原则**：入口方法永远不把异常抛给调用方，任何路径都要有返回值。
 
 ---
 
-## 14. 简易前端（Web 演示）
+## 四、配置说明
 
-> 定位：**演示与手工验收的辅助入口**，不替代测试。
+`src/main/resources/agent.properties`：
 
-### 14.1 启动
-
-1. IDEA 里 `Run` → `cli/WebMain.java`；2. 控制台出现 `[web] 已启动，浏览器打开： http://localhost:8080`；
-3. 浏览器打开该地址（**必须 http，`file://` 访问不到 `/api/*`**）。
-
-### 14.2 界面
-
-- 左右两面板绑定固定 session：`s-web-1` / `s-web-2`，**天然就是双窗口场景**，无需 `:new`/`:switch`；
-- 顶部 chip 展示已注册工具，**悬停即显示完整参数 Schema JSON**——「注册表含 Schema」最直观的证据；
-- 每个面板带快捷按钮（查天气 / 记个待办 / 算一下 / 追问 / 写周报）。
-
-### 14.3 验证对照
-
-| 操作 | 期望 | 对应验收点 | 前提 |
-|---|---|---|---|
-| 悬停 chip | 显示参数 Schema JSON | 注册表含 Schema | 任意模式 |
-| 窗口1「查天气」 | 日志出现 `tool=weather` | 循环四步 | 任意模式 |
-| 窗口1 记待办后追问待办 | 回本会话清单（不含窗口2 条目） | **缺陷 #9 复现** | 任意模式（工具真实输出） |
-| 窗口2「写周报」 | 不调工具，直接回大纲 | 直接回复分支 | **需真实模型或 DemoLlmClient** |
-| 两面板互查 | 各自只见自己消息 | 消息级会话隔离 | **需真实模型或 DemoLlmClient**；mock 下不可判 |
-
-### 14.4 接口一览
-
-| 方法 | 路径 | 说明 |
+| 配置项 | 含义 | 默认值 |
 |---|---|---|
-| GET | `/` | 返回 `resources/web/index.html` |
-| POST | `/api/chat` | 入参 `{"sessionId","input"}`；返回 `{"sessionId","reply","latencyMs"}` |
-| GET | `/api/tools` | 返回 `{"tools":[{"name","description","schema"}]}` |
-| GET | `/api/trace` | v1 返回空列表 |
+| `baseUrl` | OpenAI 兼容服务地址 | `https://api.openai.com` |
+| `apiKey` | 密钥；为空或 `mock` 时使用 Mock 模式 | 空 |
+| `model` | 模型名 | `gpt-4o-mini` |
+| `maxLoopTurns` | 单次请求内最大循环轮次 | 5 |
+| `maxContextTurns` | 上下文中保留的消息条数上限 | 10 |
+| `maxContextChars` | 上下文最大字符数，超限触发压缩 | 8000 |
+| `retryCount` | LLM 调用失败重试次数 | 2 |
+| `timeoutSeconds` | LLM 请求超时（秒） | 30 |
 
-### 14.5 让前端「问什么答什么」（可选，二选一）
+> 键名以 `AgentConfig.loadFromProperties()` 中的实际读取为准，若本地命名不同请对应调整。
 
-| 方案 | 操作 |
+其他路径约定：
+
+| 路径 | 用途 |
 |---|---|
-| 换真实模型 | `agent.properties` 填 `apiKey` / `baseUrl`，重跑 |
-| 演示 LLM | 启用 `cli/DemoLlmClient`（`WebMain` 反射注入 `AgentRuntime` 的 `LlmClient` 字段） |
+| `./sessions/{sessionId}.json` | 会话持久化 |
+| `logs/agent.log` | 运行日志（按天滚动，保留 7 天） |
 
-> `DemoLlmClient` 依赖 `WebServer` 默认的**串行**请求处理（`setExecutor(null)`）保证状态安全；
-> 若改为多线程 executor，需按 session 隔离其状态。
+---
+
+## 五、测试
+
+### 5.1 运行
+
+```bash
+# 全部测试
+mvn test
+
+# 只跑某个类
+mvn test -Dtest=RuntimeLoopTest
+```
+
+### 5.2 测试策略
+
+**核心前提：模型可替换。** 所有循环相关的测试都注入 `MockLlmClient`，按脚本依次返回响应，使每一轮输出完全可控、可复现，不依赖真实模型与网络。
+
+### 5.3 用例分层
+
+| 层 | 覆盖内容 |
+|---|---|
+| 单元层 | 工具注册与 Schema 生成 / 计算器正确性与异常 / 输出解析的六类容错 / 上下文裁剪与压缩 |
+| 集成层 | 循环决策与四条终止线 / 会话隔离与持久化接续 / 压缩后追问可用性 / trace 记录完整性 |
+| 端到端 | 双窗口场景原样跑一遍：各自查天气、写周报、记待办，再切回追问，验证互不污染且可接续 |
+
+### 5.4 断言维度
+
+不仅断言返回值，还断言四个层面：
+
+1. **返回值** —— 用户最终看到的那句话；
+2. **会话消息序列** —— 是否按「输入 → 思考 → 调用 → 结果 → 答案」正确落库；
+3. **trace** —— 调了几次、成功还是失败、耗时是否记录；
+4. **工具自身状态** —— 待办列表内容是否符合预期。
+
+---
+
+## 六、已知限制
+
+| 限制 | 说明 |
+|---|---|
+| `search` / `weather` 为 mock 数据 | 用于验证工具机制，不接真实外部服务 |
+| 压缩为基础实现 | 滑动窗口 + 摘要折叠；不做向量检索、分层记忆等复杂压缩 |
+| 字符数而非 token 估算 | 不引入 tokenizer 依赖，保守估算够用 |
+| `todo` 状态不持久化 | 待办存在工具实例内存中，进程重启即丢；对话历史不受影响 |
+| 待办未强制按会话隔离 | `scopeKey` 已预留，默认落到 `default`；对话上下文的隔离是严格按 `sessionId` 的 |
+| 工具层未做自动重试 | 超时与"确定失败"未区分，非幂等写操作缺幂等键保护（见下节） |
+| CLI 单线程 | 并发安全依赖 `ConcurrentHashMap` 等基础容器，未做多用户并发压测 |
+
+---
+
+## 七、后续可改进方向（幂等与重试）
+
+当前实现对工具失败采用"回灌给模型自行决策"的策略，这在只读工具上是安全的，但**在非幂等写操作（如真实下单）上存在重复执行风险**。若要生产化，需补三件事：
+
+1. **结果状态三态化**：把 `ToolResult` 的成功/失败扩为「成功 / 明确失败 / 未知」，未知（超时）不直接重试，改为先查询确认；
+2. **把副作用等级写进工具契约**：声明只读 / 幂等写 / 非幂等写，框架据此路由重试策略——只读自动重试，幂等写带同一幂等键重试，非幂等写不自动重试；
+3. **幂等键拆分粒度**：现有 `traceId` 每次调用前生成，重试会变成新 key。需拆成「尝试 id」（每次尝试一个）与「意图 id」（一次用户请求一个），幂等键取后者，并由执行侧的唯一约束兜底。
+
+---
+
+## 八、快速自检清单
+
+- [ ] `mvn clean package` 构建成功
+- [ ] `mvn test` 全部通过
+- [ ] `java -jar` 能启动并进入交互
+- [ ] 三工具以上且注册表能输出合法 JSON Schema
+- [ ] 输出解析能提取思考 / 工具调用 / 最终答案三类
+- [ ] 双窗口场景下两个会话互不影响，且可切回接续
+- [ ] 追问（纯对话 / 带工具）均能得到正确回答
+- [ ] 循环轮次上限生效，超限有信息返回
+- [ ] 上下文超限时触发压缩，摘要非空、消息数下降
+- [ ] 六类异常均有友好返回，程序不退出
+- [ ] `logs/agent.log` 与 `:trace` 均可查到工具调用记录
