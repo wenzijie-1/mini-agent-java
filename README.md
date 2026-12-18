@@ -4,7 +4,8 @@
 > **不依赖任何 Agent 框架**（langgraph / langchain4j / spring-ai / semantic-kernel / openhands / openclaw / PI 等一律未使用）。
 
 ---
-AI Coding提示词： https://ima.qq.com/share/#/ai-chat/YWxIRyCQf
+## AI Coding提示词： 
+https://ima.qq.com/share/#/ai-chat/YWxIRyCQf
 ## 1. 项目简介与「从零实现」的证明方式
 
 ### 1.1 它是什么
